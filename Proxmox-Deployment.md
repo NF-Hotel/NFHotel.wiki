@@ -38,8 +38,9 @@ One command creates the VM if it is missing, then builds and starts every contai
 2. Copy each `deploy/<service>/*.env.example` to the matching `.env` file and fill it in:
    `postgres.env`, `nfhotel-web.env`, `market-analysis.env`, `benchmark.env`, `nginx.env`.
    For analysis also copy `market-analysis.toml.example` to `market-analysis.toml`.
-3. Keep the database settings equal in `postgres.env` and the `ConnectionStrings__HotelDatabase`
-   line of `nfhotel-web.env`.
+3. Put the database user, password and name in `postgres.env` only. Use a password without `;`
+   or quotes (`openssl rand -hex 24`). The web service builds its connection string from that
+   file, so the password is never repeated in `nfhotel-web.env`.
 4. Run:
 
 ```bash
@@ -62,10 +63,13 @@ settings files over ssh, and runs `scripts/deploy-services.sh` there.
 
 The VM is the development environment, so `nfhotel-web.env` sets
 `ASPNETCORE_ENVIRONMENT=Development`. The application reads its database from
-`ConnectionStrings__HotelDatabase`, which points at the PostgreSQL container by name:
+`ConnectionStrings__HotelDatabase`. `deploy/nfhotel-web/docker-compose.yml` builds it from
+the `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` values of `deploy/postgres/postgres.env`
+(`scripts/deploy-services.sh` passes them to compose) and points at the PostgreSQL container by
+name:
 
 ```text
-Host=postgres;Port=5432;Database=nfhotel;Username=nfhotel;Password=<same as postgres.env>
+Host=postgres;Port=5432;Database=<POSTGRES_DB>;Username=<POSTGRES_USER>;Password=<from postgres.env>
 ```
 
 Settings files are git-ignored and never committed.
