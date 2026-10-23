@@ -1,0 +1,171 @@
+# CI/CD
+
+How a change reaches the NF Hotel server, how a deploy is approved and undone, and how the database is backed up and restored. The decisions behind it are in ADR-0007 and ADR-0008. The assessment and the quality gates are in DSA-001 (`docs/sqa/devsecops-assessment.md`).
+
+## How a release flows
+
+One repository holds it all (ADR-0016): the application, and its operations under `ops/`. The workflows (`ci.yaml`, `ops-ci.yaml`, `release.yaml`, `cd.yaml`) keep the triggers, the permissions, the `production` environment and the OIDC claims. Their steps are the local composite actions in `.github/actions/` (`release-images`, `deploy-release`, `e2e-tests`, `dast-scan`), read from the same commit, which run the scripts of `ops/scripts/`. Everything that runs on the VM is in `ops/` too.
+
+1. **Pull request.** `NF Hotel CI` builds, tests and checks the formatting on every pull request, with a read-only token and no secrets. A pull request merges when the required checks are green; no approving review is required (ADR-0019).
+2. **Merge to `main`.** CI runs again on `main`. When it is green, `NF Hotel Release` in NFHotel calls the `release-images` action. The action builds four images from that exact commit, with the compose files and scripts of `ops/` in it, and pushes them to the GitHub Container Registry:
+   - `ghcr.io/nf-hotel/nfhotel-web`
+   - `ghcr.io/nf-hotel/nfhotel-api`
+   - `ghcr.io/nf-hotel/market-analysis`
+   - `ghcr.io/nf-hotel/benchmark`
+
+   Each image is tagged `sha-<NFHotel commit>` and labelled with that commit (`org.opencontainers.image.revision`). The run summary and the artifact `release-manifest` (`release.json`) hold the commit, the operations commit (`devops_sha`, the same commit since ADR-0016), one digest per image and the hash of the migration script.
+3. **Gate (ADR-0021).** `NF Hotel CD` starts by itself in the environment `production` (`main` only). No person approves. Before any credential for the VM, it waits until every check of the release commit has finished, and it deploys only when all of them are green (success, skipped or neutral). One red check stops it, and the run summary names that check.
+4. **Deploy.** After the approval:
+   - the job joins the tailnet as a temporary node tagged `tag:ci`;
+   - it logs in to the VM with Tailscale SSH as the user `deploy`;
+   - it runs `sudo -n /usr/local/sbin/nfhotel-deploy update <operations commit>` first. That installs the deploy command, the backup command and the backup timer of the release, and only when the commit is on `main` (ADR-0018);
+   - then it runs `migrate` with the migration script, and `deploy <commit> <operations commit> <four digests>` (the `deploy-release` action).
+5. **On the VM**, the deploy command (`ops/scripts/deploy-release.sh`):
+   - backs up the database;
+   - checks out the release commit in `/opt/nfhotel`, a checkout of `NF-Hotel/NFHotel`, and uses its `ops/` (a checkout of the archived `NF-Hotel/DevOps` is still accepted until the switch of MIL-031 task 6). The application runs from the images, not from this checkout;
+   - starts the services from the digests without building anything;
+   - checks that port 80 answers 301 and HTTPS answers 200.
+
+   If the check fails, it deploys the previous release again and the run turns red.
+
+Services whose image and settings did not change are not restarted. Docker volumes, and so the database, are never removed by a deploy.
+
+## When a deploy does not start
+
+A deploy needs no approval (ADR-0021). When `NF Hotel CD` stops at "Wait until every check is green":
+
+- its summary names the check that is not green: fix it or re-run it;
+- to deploy the commit after a re-run, start `NF Hotel CD` by hand with the run ID of its `NF Hotel Release` run and `apply` ticked. It passes the same gate.
+
+## Roll back
+
+- **To the release before the latest one:** on the VM, run `sudo /usr/local/sbin/nfhotel-deploy rollback`. Running it again switches back to where you came from.
+- **To any earlier release:** start `NF Hotel CD` by hand (Actions, NF Hotel CD, Run workflow) with the run ID of the `NF Hotel Release` run you want to deploy. It is approved like any other deploy.
+- **To see what is deployed:** `sudo /usr/local/sbin/nfhotel-deploy status` prints the release log (`/var/lib/nfhotel-deploy/releases.log`).
+- **Rollback drill (MIL-021 criterion 6):** start `NF Hotel CD` by hand with `apply` and `rollback_drill` ticked. The run deploys the release, then rolls back to the previous release on purpose, and ends red. The drilled release is not recorded in the release log. Run a normal deploy of the release afterwards.
+
+A rollback changes the images and the compose files, not the database. Migrations are written so that the previous release still runs on the new schema (ADR-0008, expand then contract).
+
+## Change an action or a deploy script
+
+1. Change it in `ops/` or `.github/actions/` by a pull request; the CI (`NF Hotel Ops CI` included) must be green (CODEOWNERS asks codemikemike for review of `ops/` and `.github/`; no approval is required, ADR-0019).
+2. The next release carries it: the workflows read the actions from the same commit, so there is no pin to move.
+3. A script that runs as root on the VM (`deploy-release.sh`, `backup-database.sh`, the backup service and timer) takes effect with the next approved CD. Its first step, `nfhotel-deploy update <sha>`, installs them from the release commit, and only when that commit is on `main` (ADR-0018). The replaced copy is kept as `<file>.previous`, and the release log (`nfhotel-deploy status`) shows the old and new SHA-256. Nobody installs them by hand after the first setup below.
+
+## Back up and restore
+
+- The timer `nfhotel-backup.timer` runs `/usr/local/sbin/nfhotel-backup` every day at 02:00 UTC, and every deploy runs it first.
+- Each backup is a `pg_dump` encrypted with `age` to the public key of S03, in `/var/backups/nfhotel`. Every backup that the target lacks is copied to `BACKUP_TARGET` (the backup target on the legion laptop, set in `/etc/nfhotel/backup.env`). When the copy fails, the run warns and shows the time of the last copy that worked.
+- 14 daily and 8 weekly backups are kept on the VM.
+- **Restore drill (monthly):** copy a backup to a machine with Docker and the private key, then run:
+
+  ```bash
+  bash ops/scripts/restore-drill.sh --identity nfhotel-backup.key nfhotel-daily-<stamp>.dump.age
+  ```
+
+  It restores into a throwaway container and lists the tables, row counts and the latest migration. Record the output in an RC.
+- **A real restore** is done by S03. Stop the API, restore the decrypted dump with `pg_restore --clean` into the `postgres` container, then start the API again.
+
+## One-time setup
+
+S03 and a repository administrator do this once, in this order.
+
+### On the VM (S03)
+
+1. The production VM is `nf-hotel` (Proxmox VMID 100, Debian 13, `nf-hotel.taildb84b5.ts.net`); its host key `SHA256:Ea/3dv5VefOgI6rlseLuRBtDBmB28zebBp2hZsXSi1w` was verified over the tailnet (DSA-001 section 2.4.2, ADR-0010).
+   - **It already runs NF Hotel** from `/opt/nfhotel/deployment/compose.yaml`, which is not in git. **Do not stop or replace anything on it** before the deployment is reconciled with the repository (MIL-021 task 10, ADR-0010). Until then the deploy command refuses to run.
+   - The reconciliation, done by S03 with S01:
+     - copy `/opt/nfhotel/deployment/compose.yaml` into a pull request, with every secret replaced by a reference to a git-ignored settings file;
+     - map its services to the release images, and its volumes, PostgreSQL included, to names the release keeps;
+     - take and test a backup of the database first.
+   - Turn off SSH password login (risk R14): set `PasswordAuthentication no` and `KbdInteractiveAuthentication no` in `/etc/ssh/sshd_config.d/10-nfhotel.conf`, then run `systemctl reload ssh`.
+2. In `/opt/nfhotel`, run `sudo bash ops/scripts/install-deploy-user.sh --apply` (without `--apply` it only shows what it would do). It creates the user `deploy`, the deploy command and its single sudo rule, then prints the Tailscale steps.
+3. Run `sudo tailscale set --ssh`.
+4. On your own machine, create the backup key with `age-keygen -o nfhotel-backup.key`. Keep it offline, and never copy it to the VM.
+5. Prepare the off-VM copy on the backup host, the legion laptop of S03 (decision D7, revised 2026-10-21). The copy is write-only and limited to one folder. The target is the container `ops/deploy/backup-target`; it needs Docker and Tailscale on the laptop.
+   - On the VM, create the key for the copy, and show its public half:
+
+     ```bash
+     sudo ssh-keygen -t ed25519 -N '' -C root@nf-hotel -f /root/.ssh/nfhotel-backup
+     sudo cat /root/.ssh/nfhotel-backup.pub
+     ```
+
+   - On the laptop, in `ops/deploy/backup-target`, copy `backup-target.env.example` to `backup-target.env`. Then fill in:
+     - `BACKUP_PUBLIC_KEY`: that public key;
+     - `BACKUP_TARGET_BIND`: the tailnet address of the laptop (`tailscale ip -4`);
+     - `BACKUP_TARGET_DIR`: where the backups land.
+
+     Start the container, and read the fingerprint of its host key from the first line of its log:
+
+     ```bash
+     docker compose --env-file backup-target.env up -d --build
+     docker compose --env-file backup-target.env logs backup-target | head -1
+     ```
+
+   - In the tailnet policy, let `tag:nfhotel-vm` reach the laptop on the port of the target (2222). Nothing else needs it.
+   - On the VM, pin the host key of the target for root, and check that its fingerprint matches the log line:
+
+     ```bash
+     sudo sh -c 'ssh-keyscan -p 2222 -t ed25519 <laptop tailnet address> >> /root/.ssh/known_hosts'
+     sudo ssh-keygen -l -F '[<laptop tailnet address>]:2222' -f /root/.ssh/known_hosts
+     ```
+
+   - In `/etc/nfhotel/backup.env` on the VM, set `BACKUP_TARGET=nfhotel-backup@<laptop tailnet address>:/` and `BACKUP_SSH_PORT=2222`.
+   - In Proxmox, keep the weekly `vzdump` backup job of the VM, to a storage other than its own disk.
+
+   When the laptop is off, the backup stays on the VM and warns. The next backup copies every file that the target lacks.
+6. On the VM, install the backup:
+
+   ```bash
+   sudo bash ops/scripts/install-backup.sh --recipient <age1... public key> --apply
+   ```
+
+   Then test it once with `sudo systemctl start nfhotel-backup.service`.
+
+### In Tailscale (S03)
+
+1. Give the VM the tag `tag:nfhotel-vm` (Machines, Edit ACL tags).
+2. Add to the tailnet policy:
+
+   ```json
+   "tagOwners": { "tag:ci": ["autogroup:admin"], "tag:nfhotel-vm": ["autogroup:admin"] },
+   "grants":    [ { "src": ["tag:ci"], "dst": ["tag:nfhotel-vm"], "ip": ["tcp:22"] } ],
+   "ssh":       [ { "action": "accept", "src": ["tag:ci"], "dst": ["tag:nfhotel-vm"], "users": ["deploy"] } ]
+   ```
+
+3. Create a trust credential (workload identity federation) for GitHub Actions:
+   - scope `auth_keys`;
+   - tag `tag:ci`;
+   - limited to the repository `NF-Hotel/NFHotel` and the environment `production`.
+
+   Note its client ID and audience.
+
+### In GitHub (repository administrator)
+
+1. **Settings, Environments, New environment `production`:**
+   - no required reviewers (ADR-0021: the gate on the checks replaces the approval);
+   - deployment branches: selected branches, `main`.
+2. **Environment variables of `production`:**
+   - `TS_OIDC_CLIENT_ID` and `TS_OIDC_AUDIENCE` (from Tailscale);
+   - `NFHOTEL_VM_HOST` (the tailnet name of the VM, for example `nf-hotel`).
+
+   No secret is needed.
+3. **After the first release, make the packages public (decision D2):**
+   - Packages, each of the four images, Package settings, Change visibility.
+   - Link each package to this repository if it is not linked.
+4. **After PR #22 is merged (decision D5),** edit the ruleset `Approve merges`:
+   - require the status checks `Build, tests og sikkerhed`, `Formatering` and `Docker-build`;
+   - dismiss stale approvals;
+   - require approval of the most recent push;
+   - restrict deletions.
+
+## Which tool checks what
+
+| Gate | Where | Blocks |
+| --- | --- | --- |
+| Build, tests, NuGet audit, formatting | `NF Hotel CI` | the merge (once the checks are required) |
+| Secret scanning with push protection, Dependabot alerts, CodeQL | repository settings | a push with a secret; alerts are reviewed |
+| Every check of the commit green | the gate of `NF Hotel CD` (ADR-0021) | the deploy |
+| Health and smoke test | `nfhotel-deploy` on the VM | the release; it rolls back |
+
+Phase 2 (MIL-022) adds Trivy, SBOMs, build provenance and its verification before the deploy. Phase 3 (MIL-023) adds the hardening of the VM.
